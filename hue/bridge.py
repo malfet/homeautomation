@@ -66,22 +66,32 @@ def register_app(
     raise TimeoutError("Timed out waiting for link button press")
 
 
-def save_credentials(bridge_ip: str, credentials: dict, path: Path = CONFIG_PATH) -> None:
+def save_credentials(bridge_id: str, credentials: dict, path: Path = CONFIG_PATH) -> None:
     """Save bridge credentials to a JSON file."""
     config = {}
     if path.exists():
         config = json.loads(path.read_text())
-    config[bridge_ip] = credentials
+    config[bridge_id.lower()] = credentials
     path.write_text(json.dumps(config, indent=2) + "\n")
     print(f"Credentials saved to {path}")
 
 
-def load_credentials(bridge_ip: str, path: Path = CONFIG_PATH) -> dict | None:
-    """Load saved credentials for a bridge, or return None."""
+def load_credentials(
+    bridge_id: str, path: Path = CONFIG_PATH, *, bridge_ip: str | None = None,
+) -> dict | None:
+    """Load credentials by bridge ID, migrating a matching legacy IP entry."""
     if not path.exists():
         return None
     config = json.loads(path.read_text())
-    return config.get(bridge_ip)
+    bridge_id = bridge_id.lower()
+    if bridge_id in config:
+        return config[bridge_id]
+    if bridge_ip is not None and bridge_ip in config:
+        credentials = config.pop(bridge_ip)
+        config[bridge_id] = credentials
+        path.write_text(json.dumps(config, indent=2) + "\n")
+        return credentials
+    return None
 
 
 def get_api(bridge_ip: str, endpoint: str, app_key: str) -> dict:
@@ -257,16 +267,17 @@ def main() -> None:
 
     bridge = bridges[0] if len(bridges) == 1 else bridges[int(input("Select bridge: "))]
     ip = bridge["internalipaddress"]
+    bridge_id = bridge["id"]
 
-    creds = load_credentials(ip)
+    creds = load_credentials(bridge_id, bridge_ip=ip)
     if creds:
-        print(f"Found existing credentials for {ip}")
+        print(f"Found existing credentials for {bridge_id}")
     else:
         print(f"\nPress the link button on your bridge ({ip}), then press Enter...")
         input()
         print("Registering application...")
         creds = register_app(ip)
-        save_credentials(ip, creds)
+        save_credentials(bridge_id, creds)
         print(f"Registered! App key: {creds['username'][:8]}...")
 
     groups, ungrouped = fetch_light_info(ip, creds["username"])
