@@ -62,6 +62,12 @@ def db_connect(path: Path = DB_PATH) -> sqlite3.Connection:
         );
         CREATE INDEX IF NOT EXISTS idx_readings_station_ts
             ON readings (station_id, ts);
+        CREATE TABLE IF NOT EXISTS historic_coverage (
+            station_id INTEGER NOT NULL,
+            start_ts INTEGER NOT NULL,
+            end_ts INTEGER NOT NULL,
+            PRIMARY KEY (station_id, start_ts, end_ts)
+        );
     """)
     return conn
 
@@ -106,8 +112,10 @@ def upsert_stations(conn: sqlite3.Connection, stations: list[dict]) -> int:
     return len(rows)
 
 
-def insert_sensor_payload(conn: sqlite3.Connection, station_id: int, payload: dict) -> int:
-    """Insert sensor records from /current or /historic response. Returns row count."""
+def insert_sensor_payload(
+    conn: sqlite3.Connection, station_id: int, payload: dict, *, historic_start: int | None = None
+) -> int:
+    """Store sensor records and any historic coverage in the same transaction."""
     rows = []
     for sensor in payload.get("sensors", []):
         lsid = sensor.get("lsid")
@@ -119,13 +127,21 @@ def insert_sensor_payload(conn: sqlite3.Connection, station_id: int, payload: di
                 continue
             rows.append((station_id, lsid, ts, st, dst, json.dumps(d)))
     if rows:
-        conn.executemany(
-            """INSERT OR REPLACE INTO readings
-               (station_id, lsid, ts, sensor_type, data_structure_type, data_json)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            rows,
-        )
-        conn.commit()
+        with conn:
+            conn.executemany(
+                """INSERT OR REPLACE INTO readings
+                   (station_id, lsid, ts, sensor_type, data_structure_type, data_json)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                rows,
+            )
+            if historic_start is not None:
+                # The archive can lag behind the requested end.
+                latest = max(row[2] for row in rows)
+                if latest > historic_start:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO historic_coverage VALUES (?, ?, ?)",
+                        (station_id, historic_start, latest),
+                    )
     return len(rows)
 
 
@@ -146,23 +162,40 @@ def sync_current(conn: sqlite3.Connection, station_ids: list[int]) -> None:
         print(f"station {sid}: stored {n} sensor record(s) from /current")
 
 
+def historic_gaps(conn: sqlite3.Connection, station_id: int, start: int, end: int):
+    """Yield uncovered ranges using WeatherLink's (start, end] convention."""
+    covered = conn.execute(
+        """SELECT start_ts, end_ts FROM historic_coverage
+           WHERE station_id = ? AND start_ts < ? AND end_ts > ?
+           ORDER BY start_ts""",
+        (station_id, end, start),
+    ).fetchall()
+    cursor = start
+    for covered_start, covered_end in covered:
+        if cursor < covered_start:
+            yield cursor, covered_start
+        cursor = max(cursor, covered_end)
+    if cursor < end:
+        yield cursor, end
+
+
 def sync_historic(conn: sqlite3.Connection, station_id: int, days: int) -> None:
     end = int(time.time())
     start = end - days * 86400
     total = 0
-    cur = start
-    while cur < end:
-        win_end = min(cur + HISTORIC_WINDOW, end)
-        payload = api_get(
-            f"/historic/{station_id}",
-            {"start-timestamp": cur, "end-timestamp": win_end},
-        )
-        n = insert_sensor_payload(conn, station_id, payload)
-        total += n
-        t0 = datetime.datetime.fromtimestamp(cur, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M")
-        t1 = datetime.datetime.fromtimestamp(win_end, tz=datetime.timezone.utc).strftime("%H:%M")
-        print(f"  {t0}–{t1} UTC: {n} record(s)")
-        cur = win_end
+    for cur, gap_end in historic_gaps(conn, station_id, start, end):
+        while cur < gap_end:
+            win_end = min(cur + HISTORIC_WINDOW, gap_end)
+            payload = api_get(
+                f"/historic/{station_id}",
+                {"start-timestamp": cur, "end-timestamp": win_end},
+            )
+            n = insert_sensor_payload(conn, station_id, payload, historic_start=cur)
+            total += n
+            t0 = datetime.datetime.fromtimestamp(cur, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M")
+            t1 = datetime.datetime.fromtimestamp(win_end, tz=datetime.timezone.utc).strftime("%H:%M")
+            print(f"  {t0}–{t1} UTC: {n} record(s)")
+            cur = win_end
     print(f"station {station_id}: stored {total} historic record(s) over {days} day(s)")
 
 
