@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """WeatherLink v2 cloud client with local SQLite cache."""
 
+import argparse
 import datetime
 import json
 import sqlite3
@@ -309,6 +310,54 @@ def reception_history(conn: sqlite3.Connection, station_id: int, hours: int = 48
         prev_rx = rx
 
 
+def rain_history(
+    conn: sqlite3.Connection, station_id: int, since: datetime.datetime | None
+) -> None:
+    """Print cached rain amounts for each gauge in station-local time."""
+    station = conn.execute(
+        "SELECT name, time_zone FROM stations WHERE station_id = ?", (station_id,)
+    ).fetchone()
+    name, tz = station or ("", "UTC")
+    tz = tz or "UTC"
+    if since is not None and since.tzinfo is None:
+        since = since.replace(tzinfo=zoneinfo.ZoneInfo(tz))
+    rows = conn.execute(
+        """WITH amounts AS (
+               SELECT lsid, ts,
+                      coalesce(json_extract(data_json, '$.rainfall_mm'),
+                               json_extract(data_json, '$.rainfall_in') * 25.4) AS interval,
+                      coalesce(json_extract(data_json, '$.rainfall_last_15_min_mm'),
+                               json_extract(data_json, '$.rainfall_last_15_min_in') * 25.4) AS last_15,
+                      coalesce(json_extract(data_json, '$.rainfall_last_60_min_mm'),
+                               json_extract(data_json, '$.rainfall_last_60_min_in') * 25.4) AS last_60,
+                      coalesce(json_extract(data_json, '$.rainfall_last_24_hr_mm'),
+                               json_extract(data_json, '$.rainfall_last_24_hr_in') * 25.4) AS last_24h,
+                      coalesce(json_extract(data_json, '$.rainfall_day_mm'),
+                               json_extract(data_json, '$.rainfall_daily_mm'),
+                               json_extract(data_json, '$.rainfall_day_in') * 25.4,
+                               json_extract(data_json, '$.rainfall_daily_in') * 25.4) AS day
+               FROM readings
+               WHERE station_id = ? AND ts >= coalesce(?, 0)
+           ), ranked AS (
+               SELECT *, row_number() OVER (PARTITION BY lsid ORDER BY ts DESC) AS newest
+               FROM amounts
+               WHERE coalesce(interval, last_15, last_60, last_24h, day) IS NOT NULL
+           )
+           SELECT lsid, ts, interval, last_15, last_60, last_24h, day
+           FROM ranked WHERE newest = 1 OR ? ORDER BY ts, lsid""",
+        (station_id, since.timestamp() if since is not None else None, since is not None),
+    ).fetchall()
+    print(f"[{station_id}] {name} ({tz})")
+    if not rows:
+        print("  No cached rain readings for this query.")
+        return
+    print(f"{'Reading time':<25} {'Gauge':>8} {'Interval':>9} {'Last 15m':>9}"
+          f" {'Last 60m':>9} {'Last 24h':>9} {'Day':>9}  (mm)")
+    for lsid, ts, *amounts in rows:
+        values = " ".join(f"{amount:>9g}" if amount is not None else f"{'—':>9}" for amount in amounts)
+        print(f"{_fmt_ts(ts, tz):<25} {lsid:>8} {values}")
+
+
 def usage() -> None:
     print(f"""usage: {sys.argv[0]} <verb> [args]
 
@@ -318,6 +367,7 @@ verbs:
   sync-historic <id> [days]  backfill historic readings (default 1 day)
   status                     print last-known battery + reception per station
   reception [id] [hours]     show ISS reception history (default 48h, all stations)
+  rain [id] [--since TIME]   show cached rain amounts (default latest per gauge)
   list                       print stations in DB
 """, file=sys.stderr)
 
@@ -370,6 +420,21 @@ def main() -> None:
             if i > 0:
                 print()
             reception_history(conn, t, hours)
+    elif verb == "rain":
+        parser = argparse.ArgumentParser(prog=f"{sys.argv[0]} rain")
+        parser.add_argument("station_id", nargs="?", type=int, help="default: all stations")
+        parser.add_argument(
+            "--since", type=datetime.datetime.fromisoformat, metavar="TIME",
+            help="show all readings since an ISO date or timestamp in the station time zone "
+                 "unless an offset is supplied",
+        )
+        args = parser.parse_args(sys.argv[2:])
+        station_ids = [args.station_id] if args.station_id is not None else list_station_ids(conn)
+        if not station_ids:
+            print("no stations — run sync-stations first", file=sys.stderr)
+            sys.exit(1)
+        for station_id in station_ids:
+            rain_history(conn, station_id, args.since)
     elif verb == "list":
         for sid, name, city, fw in conn.execute(
             "SELECT station_id, name, city, firmware_version FROM stations ORDER BY station_id"
